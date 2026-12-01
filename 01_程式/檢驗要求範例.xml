@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<lisMessage>
+  <header>
+    <senderName>LIS</senderName>
+    <processingIdentifier>P</processingIdentifier>
+    <version>1394-97</version>
+    <dateTime>20261130120000</dateTime>
+  </header>
+  <request>
+    <patientInformation>
+      <patientIdentifier>PATIENT001</patientIdentifier>
+      <lastName>Demo Patient</lastName>
+      <sex>U</sex>
+    </patientInformation>
+    <testOrder>
+      <specimen>
+        <specimenIdentifier>SAMPLE001</specimenIdentifier>
+      </specimen>
+      <test>
+        <universalIdentifier>
+          <testIdentifier>SLM</testIdentifier>
+          <dilution>1</dilution>
+        </universalIdentifier>
+        <actionCode>N</actionCode>
+      </test>
+    </testOrder>
+  </request>
+</lisMessage>
+
