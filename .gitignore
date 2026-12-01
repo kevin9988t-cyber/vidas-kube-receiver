@@ -1,0 +1,15 @@
+# Patient/specimen files and FTP activity
+資料/
+**/資料/
+**/結果/
+**/待送檢驗要求/
+**/已送出/
+*.jsonl
+*.log
+# Local build output
+04_應用程式/*.exe
+05_打包設定/env/
+05_打包設定/build/
+05_打包設定/*.spec
+**/__pycache__/
+*.py[cod]
