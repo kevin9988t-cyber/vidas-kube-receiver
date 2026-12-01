@@ -230,7 +230,7 @@ def unique_name(name: str) -> str:
     return safe
 
 
-def write_atomically(path: Path, content: bytes) -> None:
+def write_atomically(path: Path, content: bytes) -> tuple[int, int, int]:
     temporary = None
     try:
         with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as stream:
@@ -238,7 +238,10 @@ def write_atomically(path: Path, content: bytes) -> None:
             stream.write(content)
             stream.flush()
             os.fsync(stream.fileno())
+        # Cache the file we published, even if another program replaces it immediately.
+        stat = temporary.stat()
         temporary.replace(path)
+        return stat.st_ino, stat.st_size, stat.st_mtime_ns
     finally:
         if temporary is not None:
             temporary.unlink(missing_ok=True)
@@ -402,8 +405,7 @@ class Receiver:
                 added.append(record)
             if repair or added:
                 lines = (json.dumps(record, ensure_ascii=False) + "\n" for record in records.values())
-                write_atomically(JSONL_PATH, "".join(lines).encode("utf-8"))
-                index_file = file_signature(JSONL_PATH)
+                index_file = write_atomically(JSONL_PATH, "".join(lines).encode("utf-8"))
             self.index_signature = None if retry else (index_file, raw_files)
         if repair:
             self.log("已整理損壞或重複的結果索引列，並從可用的原始 XML 補建。")

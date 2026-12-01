@@ -156,6 +156,24 @@ class ReceiverTests(unittest.TestCase):
         self.assertEqual([record["filename"] for record in self.records()], ["local.xml"])
         self.assertEqual(self.records()[0]["specimens"][0]["tests"][0]["value"], "4567 | example")
 
+    def test_next_poll_recovers_index_removed_immediately_after_commit(self):
+        receiver = self.receiver()
+        (app.INBOX / "local.xml").write_bytes(RESULT)
+        replace = Path.replace
+
+        def remove_after_write(path, target):
+            published = replace(path, target)
+            if target == app.JSONL_PATH:
+                published.unlink()
+            return published
+
+        with patch.object(Path, "replace", new=remove_after_write):
+            receiver.retrieve_results(FakeFTP())
+        self.assertFalse(app.JSONL_PATH.exists())
+
+        receiver.retrieve_results(FakeFTP())
+        self.assertEqual([record["filename"] for record in self.records()], ["local.xml"])
+
     def test_torn_legacy_index_rebuild_keeps_good_rows_and_drops_replays(self):
         receiver = self.receiver()
         old = app.parse_result(RESULT, "old.xml")
