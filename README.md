@@ -1,6 +1,6 @@
 # VIDAS KUBE 檢體結果接收程式
 
-Windows 桌面工具，透過 KUBE／BCI Connect FTP 介面下載結果 XML、檢視檢體報告，並將 LIS 檢驗要求上傳至儀器。支援 FTP 輪詢、結果解析與 XML 要求驗證。
+Windows 桌面工具，透過 KUBE／BCI Connect FTP 介面下載結果 XML、檢視檢體報告，並將 LIS 檢驗要求上傳至 BCI Connect FTP 的 `/download`。支援 FTP 輪詢、結果解析與 XML 要求驗證。
 
 ## 建置與啟動
 
@@ -26,5 +26,6 @@ FTP 帳號、密碼與伺服器位址由設備管理者提供。此程式使用�
 
 - `01_程式`：桌面介面、assay code 清單、範例 XML 及建置腳本。
 - `02_使用說明`：安裝、操作、檢驗要求及通訊安全說明。
+- [收送規格與驗收](docs/receiver-spec.md) 包含 PRD、SDD 和測試對照。
 
 程式是通訊與資料檢視工具，不是診斷或結果覆核工具。
