@@ -357,10 +357,10 @@ class App:
         ttk.Label(report_bar, textvariable=self.report_count, style="Count.TLabel").pack(side="left")
         table_frame = ttk.Frame(report_tab, style="Card.TFrame", padding=1); table_frame.grid(row=1, column=0, sticky="nsew")
         table_frame.columnconfigure(0, weight=1); table_frame.rowconfigure(0, weight=1)
-        columns = ("specimen", "patient", "item", "value", "status", "received")
+        columns = ("specimen", "patient", "item", "value", "unit", "status", "received")
         self.report_table = ttk.Treeview(table_frame, columns=columns, show="headings", selectmode="browse")
-        headings = {"specimen": "檢體條碼號", "patient": "病歷號", "item": "報告項目", "value": "數值", "status": "狀態／旗標", "received": "接收時間"}
-        widths = {"specimen": 170, "patient": 150, "item": 230, "value": 210, "status": 140, "received": 160}
+        headings = {"specimen": "檢體條碼號", "patient": "病歷號", "item": "報告項目", "value": "數值", "unit": "單位", "status": "狀態／旗標", "received": "接收時間"}
+        widths = {"specimen": 170, "patient": 150, "item": 230, "value": 150, "unit": 90, "status": 140, "received": 160}
         for column in columns:
             self.report_table.heading(column, text=headings[column])
             self.report_table.column(column, width=widths[column], minwidth=90, anchor="w")
@@ -489,11 +489,9 @@ class App:
                             if code and code not in item:
                                 item = f"{item} ({code})"
                             result = test.get("value") or "（無數值）"
-                            unit = test.get("unit", "")
-                            if unit:
-                                result = f"{result} {unit}"
+                            unit = test.get("unit") or "-"
                             status = " / ".join(x for x in (test.get("result_status", ""), test.get("abnormal_flags", "")) if x) or "-"
-                            rows.append((specimen_id, patient_id, item, result, status, received or "-"))
+                            rows.append((specimen_id, patient_id, item, result, unit, status, received or "-"))
                 for row_index, row in enumerate(reversed(rows[-5000:])):
                     self.report_table.insert("", "end", values=row, tags=("alternate",) if row_index % 2 else ())
                 count = len(rows)
