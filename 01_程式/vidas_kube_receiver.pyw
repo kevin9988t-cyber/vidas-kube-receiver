@@ -355,7 +355,6 @@ class App:
         report_bar = ttk.Frame(report_tab, style="Card.TFrame", padding=(4, 2, 4, 12)); report_bar.grid(row=0, column=0, sticky="ew")
         self.report_count = tk.StringVar(value="尚無報告資料")
         ttk.Label(report_bar, textvariable=self.report_count, style="Count.TLabel").pack(side="left")
-        ttk.Button(report_bar, text="重新整理", command=self.refresh_reports).pack(side="right")
         table_frame = ttk.Frame(report_tab, style="Card.TFrame", padding=1); table_frame.grid(row=1, column=0, sticky="nsew")
         table_frame.columnconfigure(0, weight=1); table_frame.rowconfigure(0, weight=1)
         columns = ("specimen", "patient", "item", "value", "status", "received")
@@ -509,4 +508,5 @@ class App:
 
 if __name__ == "__main__":
     root = tk.Tk(); App(root); root.mainloop()
+
 
