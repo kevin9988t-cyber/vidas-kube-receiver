@@ -294,6 +294,8 @@ class Receiver:
                 self.log("FTP 連線成功，開始檢查結果與待送檢驗要求。")
                 while not self.stop.is_set():
                     self.retrieve_results(ftp)
+                    if self.stop.is_set():
+                        break
                     self.send_requests(ftp)
                     self.stop.wait(s["poll_seconds"])
             except (*ftplib.all_errors, ValueError) as exc:
@@ -429,6 +431,8 @@ class Receiver:
             self.log(f"FTP 已回覆上傳成功，暫時無法封存 {job.name}：{exc}；下一輪只重試封存。")
 
     def send_requests(self, ftp: ftplib.FTP) -> None:
+        if self.stop.is_set():
+            return
         with storage_lock():
             for job in CONFIRMED.glob("request-*"):
                 self.archive_request(job)
@@ -439,6 +443,8 @@ class Receiver:
                     self.notified_jobs.add(job)
 
         for path in sorted(PENDING.glob("*.xml")):
+            if self.stop.is_set():
+                return
             try:
                 content = path.read_bytes()
                 validate_request(content, path.name)
@@ -448,6 +454,8 @@ class Receiver:
 
             # Move the only queued copy out of the automatic-send directory before FTP.
             with storage_lock():
+                if self.stop.is_set():
+                    return
                 earlier = (job / path.name for folder in (UNCONFIRMED, CONFIRMED) for job in folder.glob("request-*"))
                 if any(previous.exists() for previous in earlier):
                     self.log(f"檢驗要求 {path.name} 有同名檔案待確認或封存，暫停上傳。")
@@ -467,6 +475,16 @@ class Receiver:
                 if staged.read_bytes() != content:
                     self.log(f"檢驗要求 {path.name} 在驗證後被更動，尚未上傳；請檢查待確認檔案。")
                     continue
+                if self.stop.is_set():
+                    try:
+                        with storage_lock():
+                            # Restore without overwriting a newly queued same-name file.
+                            path.hardlink_to(staged)
+                            staged.unlink()
+                            job.rmdir()
+                    except OSError as exc:
+                        self.log(f"已停止，檢驗要求 {path.name} 尚未上傳；無法復原待送狀態：{exc}。")
+                    return
                 ftp.storbinary(f"STOR /download/{path.name}", BytesIO(content))
             except ftplib.all_errors as exc:
                 self.log(f"檢驗要求 {path.name} 送出結果待確認：{exc}。")

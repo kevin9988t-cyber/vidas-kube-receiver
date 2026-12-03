@@ -22,6 +22,8 @@
 
 同名要求仍在「待確認」或「待封存」時，新的同名待送檔會暫停上傳。FTP 成功只代表檔案已交付 FTP 伺服器。儀器是否受理須由設備端紀錄確認。實作見[接收程式](../01_程式/vidas_kube_receiver.pyw)。
 
+程式收到停止指示後會停止啟動新的上傳，已開始的上傳依原流程記錄狀態。若指示到達時檔案已暫存、上傳尚未開始，程式嘗試放回待送資料夾。放回失敗時會記錄在日誌並保留原檔。
+
 ## TDD 測試設計與驗收
 
 使用含 Tkinter 的 Python，從 Repo 根目錄執行 `python -m unittest discover -s tests -v`。下列驗收使用假 FTP、暫存資料夾及故障注入。測試來源見[回歸測試](../tests/test_receiver.py)。
@@ -33,5 +35,6 @@
 | 本機原始 XML 移除後，可下載同名新內容並保留新舊索引列。輪詢略過未變檔案，有變更或寫入失敗時重新處理 | `test_reused_result_filename_keeps_old_and_new_content`<br>`test_idle_poll_skips_raw_reads_but_changed_files_and_failed_writes_retry` |
 | FTP 回覆中斷或無法落本機紀錄時保留待確認。已確認的上傳遇到封存失敗時只重試封存 | `test_lost_stor_reply_retains_original_and_blocks_same_name`<br>`test_acknowledged_stor_without_local_receipt_stays_pending_confirmation`<br>`test_successful_stor_is_not_repeated_after_archive_failure` |
 | 驗證後變動的檔案不會上傳。同一行程的兩個接收執行緒同時讀到同一份待送檔時，只上傳一次 | `test_request_changed_after_validation_is_not_sent`<br>`test_competing_workers_only_transfer_the_same_queued_file_once` |
+| 下載或暫存期間停止時保留待送要求。同名新檔受保護，已啟動的上傳仍完成本機狀態更新 | `test_stop_during_result_download_never_starts_an_upload`<br>`test_stop_after_staging_restores_the_unsent_request`<br>`test_stop_after_staging_does_not_overwrite_new_same_name_file`<br>`test_stop_during_upload_finishes_inflight_job_only` |
 
 **實機未驗證。** 以上測試覆蓋本機收送與檔案恢復。報告頁欄位與 BCI Connect 實際收送仍待用實機資料驗證，KUBE 受理狀態須核對設備端紀錄。
