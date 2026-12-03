@@ -3,15 +3,17 @@ from __future__ import annotations
 
 import ftplib
 import json
-import logging
+import os
 import queue
-import shutil
 import sys
+import tempfile
 import threading
 import time
 import tkinter as tk
 import xml.etree.ElementTree as ET
+from contextlib import contextmanager
 from datetime import datetime
+from io import BytesIO
 from pathlib import Path
 from tkinter import messagebox, ttk
 
@@ -22,16 +24,16 @@ DATA_DIR = APP_DIR.parent / "資料"
 INBOX = DATA_DIR / "結果"
 PENDING = DATA_DIR / "待送檢驗要求"
 SENT = DATA_DIR / "已送出"
+UNCONFIRMED = DATA_DIR / "待確認"
+CONFIRMED = DATA_DIR / "待封存"
 LOG_PATH = DATA_DIR / "連線紀錄.log"
 JSONL_PATH = DATA_DIR / "結果資料.jsonl"
 ASSAY_CATALOG_PATH = RESOURCE_DIR / "assay_catalog.json"
 POLL_SECONDS = 30
 
 
-def tag(element: ET.Element, name: str) -> ET.Element | None:
-    if element is None:
-        return None
-    return next((child for child in list(element) if child.tag.rsplit("}", 1)[-1] == name), None)
+def tag(element: ET.Element | None, name: str) -> ET.Element | None:
+    return None if element is None else element.find(f"{{*}}{name}")
 
 
 def value(element: ET.Element, name: str, default: str = "") -> str:
@@ -107,11 +109,6 @@ def parse_result(xml_bytes: bytes, filename: str) -> dict:
                 assay = next((e for e in universal.iter() if e.tag.rsplit("}", 1)[-1] == "test"), None) if universal is not None else None
                 result_values = [((e.text or "").strip()) for e in result.iter() if e.tag.rsplit("}", 1)[-1] in ("value", "num1") and (e.text or "").strip()]
                 interpretation = descendant_value(result, "interpretation")
-                if not interpretation:
-                    interpretation = next(((e.text or "").strip() for e in result.iter() if e.tag.rsplit("}", 1)[-1] == "interpretation" and e.text), "")
-                if not interpretation:
-                    interpretation_node = next((e for e in result.iter() if e.tag.rsplit("}", 1)[-1] == "interpretation"), None)
-                    interpretation = value(interpretation_node, "name") or value(interpretation_node, "code")
                 result_value = " | ".join(result_values)
                 if interpretation and interpretation not in result_values:
                     result_value = f"{result_value} | {interpretation}" if result_value else interpretation
@@ -136,7 +133,7 @@ def validate_request(xml_bytes: bytes, filename: str) -> None:
     """Check LIS request fields against the VIDAS KUBE 063182-04 manual."""
     try:
         root = ET.fromstring(xml_bytes)
-    except ET.ParseError as exc:
+    except (ET.ParseError, LookupError, ValueError) as exc:
         raise ValueError(f"{filename}：XML 格式錯誤（{exc}）") from exc
     if root.tag.rsplit("}", 1)[-1] != "lisMessage":
         raise ValueError(f"{filename}：根元素必須是 <lisMessage>。")
@@ -233,13 +230,52 @@ def unique_name(name: str) -> str:
     return safe
 
 
+def write_atomically(path: Path, content: bytes) -> tuple[int, int, int]:
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as stream:
+            temporary = Path(stream.name)
+            stream.write(content)
+            stream.flush()
+            os.fsync(stream.fileno())
+        # Cache the file we published, even if another program replaces it immediately.
+        stat = temporary.stat()
+        temporary.replace(path)
+        return stat.st_ino, stat.st_size, stat.st_mtime_ns
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+
+
+def file_signature(path: Path) -> tuple[int, int, int] | None:
+    try:
+        stat = path.stat()
+    except FileNotFoundError:
+        return None
+    return stat.st_ino, stat.st_size, stat.st_mtime_ns
+
+
+@contextmanager
+def storage_lock():
+    # Closing the handle releases the lock even if the process exits.
+    with (DATA_DIR / ".receiver.lock").open("a+b") as stream:
+        if os.name == "nt":
+            import msvcrt
+            msvcrt.locking(stream.fileno(), msvcrt.LK_LOCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(stream, fcntl.LOCK_EX)
+        yield
+
+
 class Receiver:
     def __init__(self, settings: dict, events: queue.Queue[str], stop: threading.Event):
         self.settings, self.events, self.stop = settings, events, stop
-        self.seen = set()
-        INBOX.mkdir(parents=True, exist_ok=True)
-        PENDING.mkdir(parents=True, exist_ok=True)
-        SENT.mkdir(parents=True, exist_ok=True)
+        self.index_signature = None
+        self.bad_local_results: set[str] = set()
+        self.notified_jobs: set[Path] = set()
+        for folder in (INBOX, PENDING, SENT, UNCONFIRMED, CONFIRMED):
+            folder.mkdir(parents=True, exist_ok=True)
 
     def log(self, text: str) -> None:
         self.events.put(text)
@@ -248,6 +284,7 @@ class Receiver:
             f.write(f"{datetime.now().astimezone().isoformat(timespec='seconds')} {text}\n")
 
     def run(self) -> None:
+        self.recover_result_index()
         while not self.stop.is_set():
             ftp = None
             try:
@@ -259,7 +296,7 @@ class Receiver:
                     self.retrieve_results(ftp)
                     self.send_requests(ftp)
                     self.stop.wait(s["poll_seconds"])
-            except (OSError, *ftplib.all_errors, ET.ParseError, ValueError) as exc:
+            except (*ftplib.all_errors, ValueError) as exc:
                 self.log(f"連線或傳輸錯誤：{exc}；5 秒後重試。")
             finally:
                 if ftp is not None:
@@ -272,40 +309,176 @@ class Receiver:
         try:
             names = ftp.nlst("/upload")
         except ftplib.error_perm as exc:
-            if str(exc).startswith("550"): return
-            raise
+            if not str(exc).startswith("550"):
+                raise
+            names = []
         for raw_name in names:
-            name = unique_name(raw_name)
-            if name in self.seen or not name.lower().endswith(".xml"): continue
+            try:
+                name = unique_name(raw_name)
+            except ValueError as exc:
+                self.log(f"已略過結果檔名：{exc}。")
+                continue
+            if not name.lower().endswith(".xml"):
+                continue
             local = INBOX / name
-            if local.exists():
-                self.seen.add(name); continue
-            chunks: list[bytes] = []
-            ftp.retrbinary(f"RETR /upload/{name}", chunks.append)
-            content = b"".join(chunks)
-            parsed = parse_result(content, name)
-            local.write_bytes(content)
-            with JSONL_PATH.open("a", encoding="utf-8") as f:
-                f.write(json.dumps(parsed, ensure_ascii=False) + "\n")
-            self.seen.add(name)
+            if local.exists() and name not in self.bad_local_results:
+                continue
+            content = BytesIO()
+            try:
+                ftp.retrbinary(f"RETR /upload/{name}", content.write)
+            except ftplib.error_perm as exc:
+                if not str(exc).startswith("550"):
+                    raise
+                self.log(f"無法下載結果 {name}：{exc}；下一輪重試。")
+                continue
+            try:
+                xml = content.getvalue()
+                # Keep a broken remote XML eligible for retry if the instrument corrects it.
+                ET.fromstring(xml)
+                with storage_lock():
+                    if local.exists():
+                        try:
+                            ET.fromstring(local.read_bytes())
+                        except (ET.ParseError, LookupError, ValueError):
+                            pass
+                        else:
+                            continue
+                    write_atomically(local, xml)
+            except (ET.ParseError, LookupError, ValueError, OSError) as exc:
+                self.log(f"無法儲存結果 {name}：{exc}；下一輪重試。")
+        self.recover_result_index()
+
+    def recover_result_index(self) -> None:
+        try:
+            self.index_local_results()
+        except OSError as exc:
+            self.log(f"無法更新結果索引：{exc}；已保留原始 XML，下一輪重試。")
+
+    def index_local_results(self) -> None:
+        added = []
+        with storage_lock():
+            raw_files = tuple(
+                (path, file_signature(path))
+                for path in sorted(INBOX.iterdir()) if path.suffix.lower() == ".xml"
+            )
+            index_file = file_signature(JSONL_PATH)
+            # An unchanged poll only stats files. A failed commit keeps the old signature.
+            if self.index_signature == (index_file, raw_files):
+                return
+            records = {}
+            repair = False
+            retry = False
+            if index_file is not None:
+                with JSONL_PATH.open("rb") as index:
+                    for line in index:
+                        if not line.strip():
+                            continue
+                        try:
+                            record = json.loads(line)
+                            name = record["filename"]
+                            if not isinstance(name, str) or not name:
+                                raise ValueError("缺少結果檔名")
+                        except (UnicodeError, ValueError, KeyError, TypeError):
+                            repair = True
+                            continue
+                        key = (name, str(record.get("xml", "")))
+                        if key in records:
+                            repair = True
+                            continue
+                        records[key] = record
+            for path, _ in raw_files:
+                try:
+                    content = path.read_bytes()
+                    key = (path.name, content.decode("utf-8", errors="replace"))
+                    if key in records:
+                        self.bad_local_results.discard(path.name)
+                        continue
+                    record = parse_result(content, path.name)
+                    record["received_at"] = datetime.fromtimestamp(path.stat().st_mtime).astimezone().isoformat(timespec="seconds")
+                except (ET.ParseError, LookupError, ValueError, OSError) as exc:
+                    retry |= isinstance(exc, OSError)
+                    self.bad_local_results.add(path.name)
+                    self.log(f"無法建立結果索引 {path.name}：{exc}；下一輪重試。")
+                    continue
+                self.bad_local_results.discard(path.name)
+                records[key] = record
+                added.append(record)
+            if repair or added:
+                lines = (json.dumps(record, ensure_ascii=False) + "\n" for record in records.values())
+                index_file = write_atomically(JSONL_PATH, "".join(lines).encode("utf-8"))
+            self.index_signature = None if retry else (index_file, raw_files)
+        if repair:
+            self.log("已整理損壞或重複的結果索引列，並從可用的原始 XML 補建。")
+        for parsed in added:
             count = sum(len(x["tests"]) for x in parsed["specimens"])
-            self.log(f"已接收 {name}（{len(parsed['specimens'])} 個檢體，{count} 筆檢驗結果）。")
+            self.log(f"已接收 {parsed['filename']}（{len(parsed['specimens'])} 個檢體，{count} 筆檢驗結果）。")
+
+    def archive_request(self, job: Path) -> None:
+        try:
+            original = next(job.iterdir(), None)
+            if original is not None:
+                target = SENT / original.name
+                if target.exists():
+                    target = SENT / f"{original.stem}_{job.name}{original.suffix}"
+                if target.exists():
+                    raise FileExistsError(f"封存目標已存在：{target.name}")
+                original.rename(target)
+                self.log(f"已封存 FTP 上傳成功的檢驗要求 {original.name}。")
+            job.rmdir()
+        except OSError as exc:
+            self.log(f"FTP 已回覆上傳成功，暫時無法封存 {job.name}：{exc}；下一輪只重試封存。")
 
     def send_requests(self, ftp: ftplib.FTP) -> None:
+        with storage_lock():
+            for job in CONFIRMED.glob("request-*"):
+                self.archive_request(job)
+            for job in UNCONFIRMED.glob("request-*"):
+                original = next(job.iterdir(), None)
+                if original is not None and job not in self.notified_jobs:
+                    self.log(f"檢驗要求 {original.name} 待確認；請核對 FTP 與儀器紀錄後再處理。")
+                    self.notified_jobs.add(job)
+
         for path in sorted(PENDING.glob("*.xml")):
-            content = path.read_bytes()
             try:
+                content = path.read_bytes()
                 validate_request(content, path.name)
-            except ValueError as exc:
+            except (OSError, ValueError) as exc:
                 self.log(f"檢驗要求未送出：{exc}")
                 continue
-            with path.open("rb") as stream:
-                ftp.storbinary(f"STOR /download/{path.name}", stream)
-            target = SENT / path.name
-            if target.exists():
-                target = SENT / f"{path.stem}_{int(time.time())}{path.suffix}"
-            shutil.move(str(path), str(target))
-            self.log(f"已送出檢驗要求 {path.name}。")
+
+            # Move the only queued copy out of the automatic-send directory before FTP.
+            with storage_lock():
+                earlier = (job / path.name for folder in (UNCONFIRMED, CONFIRMED) for job in folder.glob("request-*"))
+                if any(previous.exists() for previous in earlier):
+                    self.log(f"檢驗要求 {path.name} 有同名檔案待確認或封存，暫停上傳。")
+                    continue
+                if not path.exists():
+                    continue
+                job = Path(tempfile.mkdtemp(dir=UNCONFIRMED, prefix="request-"))
+                staged = job / path.name
+                try:
+                    path.rename(staged)
+                except OSError as exc:
+                    job.rmdir()
+                    self.log(f"無法暫存檢驗要求 {path.name}：{exc}；下一輪重試。")
+                    continue
+
+            try:
+                if staged.read_bytes() != content:
+                    self.log(f"檢驗要求 {path.name} 在驗證後被更動，尚未上傳；請檢查待確認檔案。")
+                    continue
+                ftp.storbinary(f"STOR /download/{path.name}", BytesIO(content))
+            except ftplib.all_errors as exc:
+                self.log(f"檢驗要求 {path.name} 送出結果待確認：{exc}。")
+                raise
+
+            # A crash before this rename leaves the request pending manual confirmation.
+            try:
+                with storage_lock():
+                    delivered = job.rename(CONFIRMED / job.name)
+                    self.archive_request(delivered)
+            except OSError as exc:
+                self.log(f"FTP 已回覆 {path.name} 上傳成功，但無法更新本機狀態：{exc}；請檢查待確認檔案。")
 
 
 class App:
@@ -314,9 +487,7 @@ class App:
         root.title("VIDAS KUBE")
         root.geometry("1080x740"); root.minsize(820, 600); root.configure(bg="#f4f7fb")
         self.events: queue.Queue[str] = queue.Queue(); self.stop = threading.Event(); self.worker = None
-        self.host = tk.StringVar(); self.port = tk.StringVar(value="21"); self.username = tk.StringVar(); self.password = tk.StringVar()
-        self.interval = tk.StringVar(value=str(POLL_SECONDS)); self.passive = tk.BooleanVar(value=True)
-        self.settings_configured = False
+        self.settings = None
         self.status = tk.StringVar(value="尚未連線")
         self.report_signature = None
         self.next_report_refresh = 0.0
@@ -379,20 +550,11 @@ class App:
         self.root.after(150, self.poll); root.protocol("WM_DELETE_WINDOW", self.close)
 
     def begin(self):
-        if not self.settings_configured:
+        if self.settings is None:
             self.open_settings()
-            if not self.settings_configured:
-                return
-        try:
-            host, user = self.host.get().strip(), self.username.get().strip()
-            port, interval = int(self.port.get()), int(self.interval.get())
-            if not host or not user or not self.password.get(): raise ValueError("請填寫 IP 位址、FTP 帳號與密碼。")
-            if not 1 <= port <= 65535 or not 10 <= interval <= 3600: raise ValueError("埠號須為 1–65535，檢查間隔須為 10–3600 秒。")
-        except ValueError as exc:
-            messagebox.showerror("設定有誤", str(exc)); return
-        settings = {"host": host, "port": port, "username": user, "password": self.password.get(), "poll_seconds": interval, "passive": self.passive.get()}
+            return
         self.stop.clear(); self.start.configure(state="disabled"); self.stop_button.configure(state="normal"); self.settings_button.configure(state="disabled"); self.status.set("連線中…")
-        self.worker = threading.Thread(target=Receiver(settings, self.events, self.stop).run, daemon=True); self.worker.start()
+        self.worker = threading.Thread(target=Receiver(self.settings, self.events, self.stop).run, daemon=True); self.worker.start()
 
     def open_settings(self):
         if self.worker and self.worker.is_alive() and not self.stop.is_set():
@@ -405,13 +567,14 @@ class App:
         dialog.configure(bg="#f3f6fa")
         body = ttk.Frame(dialog, padding=20); body.pack(fill="both", expand=True)
         ttk.Label(body, text="KUBE／BCI Connect", style="Title.TLabel").grid(row=0, column=0, columnspan=2, sticky="w", pady=(0, 14))
+        settings = self.settings or {}
         values = {
-            "host": tk.StringVar(value=self.host.get()),
-            "port": tk.StringVar(value=self.port.get()),
-            "username": tk.StringVar(value=self.username.get()),
-            "password": tk.StringVar(value=self.password.get()),
-            "interval": tk.StringVar(value=self.interval.get()),
-            "passive": tk.BooleanVar(value=self.passive.get()),
+            "host": tk.StringVar(value=settings.get("host", "")),
+            "port": tk.StringVar(value=settings.get("port", 21)),
+            "username": tk.StringVar(value=settings.get("username", "")),
+            "password": tk.StringVar(value=settings.get("password", "")),
+            "interval": tk.StringVar(value=settings.get("poll_seconds", POLL_SECONDS)),
+            "passive": tk.BooleanVar(value=settings.get("passive", True)),
         }
         fields = [("KUBE／BCI Connect IP 位址", "host"), ("FTP 埠號", "port"), ("FTP 帳號", "username"), ("FTP 密碼", "password"), ("檢查間隔（秒）", "interval")]
         for index, (label, key) in enumerate(fields, 1):
@@ -424,16 +587,18 @@ class App:
                 host = values["host"].get().strip()
                 username = values["username"].get().strip()
                 port, interval = int(values["port"].get()), int(values["interval"].get())
-                if not host or not username or not values["password"].get():
+                password = values["password"].get()
+                if not host or not username or not password:
                     raise ValueError("請填寫 IP 位址、FTP 帳號與密碼。")
                 if not 1 <= port <= 65535 or not 10 <= interval <= 3600:
                     raise ValueError("埠號須為 1–65535，檢查間隔須為 10–3600 秒。")
             except ValueError as exc:
                 messagebox.showerror("設定有誤", str(exc), parent=dialog)
                 return
-            self.host.set(host); self.port.set(str(port)); self.username.set(username)
-            self.password.set(values["password"].get()); self.interval.set(str(interval)); self.passive.set(values["passive"].get())
-            self.settings_configured = True
+            self.settings = {
+                "host": host, "port": port, "username": username, "password": password,
+                "poll_seconds": interval, "passive": values["passive"].get(),
+            }
             dialog.destroy()
 
         buttons = ttk.Frame(body); buttons.grid(row=12, column=0, columnspan=2, sticky="e")
