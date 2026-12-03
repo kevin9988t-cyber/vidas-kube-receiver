@@ -113,6 +113,80 @@ class ReceiverTests(unittest.TestCase):
         self.assertEqual([record["filename"] for record in self.records()], ["first.xml"])
         self.assertEqual(ftp.downloads, ["first.xml"])
 
+    def test_stop_during_result_download_never_starts_an_upload(self):
+        receiver = self.receiver()
+        ftp = FakeFTP({"result.xml": RESULT})
+        queued = app.PENDING / "stopped.xml"
+        queued.write_bytes(REQUEST)
+        original_retrbinary = ftp.retrbinary
+
+        def receive_and_stop(*args):
+            original_retrbinary(*args)
+            receiver.stop.set()
+
+        with patch.object(ftp, "retrbinary", side_effect=receive_and_stop), patch.object(app, "ftp_connect", return_value=ftp):
+            receiver.run()
+
+        self.assertEqual(ftp.uploads, [])
+        self.assertEqual(queued.read_bytes(), REQUEST)
+        self.assertEqual((app.INBOX / "result.xml").read_bytes(), RESULT)
+
+    def test_stop_after_staging_restores_the_unsent_request(self):
+        receiver = self.receiver()
+        ftp = FakeFTP()
+        queued = app.PENDING / "stopped.xml"
+        queued.write_bytes(REQUEST)
+        original_read = Path.read_bytes
+
+        def read_and_stop(path):
+            content = original_read(path)
+            if path.parent.parent == app.UNCONFIRMED:
+                receiver.stop.set()
+            return content
+
+        with patch.object(Path, "read_bytes", read_and_stop):
+            receiver.send_requests(ftp)
+
+        self.assertEqual(ftp.uploads, [])
+        self.assertEqual(queued.read_bytes(), REQUEST)
+        self.assertEqual(list(app.UNCONFIRMED.iterdir()), [])
+
+    def test_stop_during_upload_finishes_inflight_job_only(self):
+        receiver = self.receiver()
+        ftp = FakeFTP()
+        ftp.after_upload = receiver.stop.set
+        (app.PENDING / "first.xml").write_bytes(REQUEST)
+        second = app.PENDING / "second.xml"
+        second.write_bytes(REQUEST)
+
+        receiver.send_requests(ftp)
+
+        self.assertEqual(ftp.uploads, [("STOR /download/first.xml", REQUEST)])
+        self.assertEqual((app.SENT / "first.xml").read_bytes(), REQUEST)
+        self.assertEqual(second.read_bytes(), REQUEST)
+
+    def test_stop_after_staging_does_not_overwrite_new_same_name_file(self):
+        receiver = self.receiver()
+        ftp = FakeFTP()
+        queued = app.PENDING / "stopped.xml"
+        queued.write_bytes(REQUEST)
+        original_read = Path.read_bytes
+
+        def read_and_stop(path):
+            content = original_read(path)
+            if path.parent.parent == app.UNCONFIRMED:
+                queued.write_bytes(b"new queued content")
+                receiver.stop.set()
+            return content
+
+        with patch.object(Path, "read_bytes", read_and_stop):
+            receiver.send_requests(ftp)
+
+        self.assertEqual(ftp.uploads, [])
+        self.assertEqual(queued.read_bytes(), b"new queued content")
+        original, = app.UNCONFIRMED.glob("*/stopped.xml")
+        self.assertEqual(original.read_bytes(), REQUEST)
+
     def test_local_index_recovers_on_start_even_if_ftp_is_unavailable(self):
         receiver = self.receiver()
         (app.INBOX / "local.xml").write_bytes(RESULT)
