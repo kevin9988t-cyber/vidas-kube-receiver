@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import ftplib
+import hashlib
 import json
 import os
 import queue
@@ -11,6 +12,7 @@ import threading
 import time
 import tkinter as tk
 import xml.etree.ElementTree as ET
+from bisect import bisect_right
 from contextlib import contextmanager
 from datetime import datetime
 from io import BytesIO
@@ -30,6 +32,7 @@ LOG_PATH = DATA_DIR / "連線紀錄.log"
 JSONL_PATH = DATA_DIR / "結果資料.jsonl"
 ASSAY_CATALOG_PATH = RESOURCE_DIR / "assay_catalog.json"
 POLL_SECONDS = 30
+RESULT_RECHECKS_PER_POLL = 5
 
 
 def tag(element: ET.Element | None, name: str) -> ET.Element | None:
@@ -230,7 +233,7 @@ def unique_name(name: str) -> str:
     return safe
 
 
-def write_atomically(path: Path, content: bytes) -> tuple[int, int, int]:
+def write_atomically(path: Path, content: bytes, *, mtime_ns: int | None = None) -> tuple[int, int, int]:
     temporary = None
     try:
         with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as stream:
@@ -238,6 +241,8 @@ def write_atomically(path: Path, content: bytes) -> tuple[int, int, int]:
             stream.write(content)
             stream.flush()
             os.fsync(stream.fileno())
+        if mtime_ns is not None:
+            os.utime(temporary, ns=(mtime_ns, mtime_ns))
         # Cache the file we published, even if another program replaces it immediately.
         stat = temporary.stat()
         temporary.replace(path)
@@ -273,6 +278,7 @@ class Receiver:
         self.settings, self.events, self.stop = settings, events, stop
         self.index_signature = None
         self.bad_local_results: set[str] = set()
+        self.last_rechecked_result = ""
         self.notified_jobs: set[Path] = set()
         for folder in (INBOX, PENDING, SENT, UNCONFIRMED, CONFIRMED):
             folder.mkdir(parents=True, exist_ok=True)
@@ -312,6 +318,7 @@ class Receiver:
             if not str(exc).startswith("550"):
                 raise
             names = []
+        result_names = {}
         for raw_name in names:
             try:
                 name = unique_name(raw_name)
@@ -320,16 +327,24 @@ class Receiver:
                 continue
             if not name.lower().endswith(".xml"):
                 continue
-            local = INBOX / name
-            if local.exists() and name not in self.bad_local_results:
-                continue
+            result_names[name] = INBOX / name
+        cached = sorted(name for name, local in result_names.items()
+                        if local.exists() and name not in self.bad_local_results)
+        cached_names = set(cached)
+        start = bisect_right(cached, self.last_rechecked_result)
+        recheck = (cached[start:] + cached[:start])[:RESULT_RECHECKS_PER_POLL]
+        fresh = [name for name in result_names if name not in cached_names]
+        for name in fresh + recheck:
+            if name in cached_names:
+                self.last_rechecked_result = name
+            local = result_names[name]
             content = BytesIO()
             try:
                 ftp.retrbinary(f"RETR /upload/{name}", content.write)
             except ftplib.error_perm as exc:
                 if not str(exc).startswith("550"):
                     raise
-                self.log(f"無法下載結果 {name}：{exc}；下一輪重試。")
+                self.log(f"無法下載結果 {name}：{exc}；後續輪詢再試。")
                 continue
             try:
                 xml = content.getvalue()
@@ -337,15 +352,23 @@ class Receiver:
                 ET.fromstring(xml)
                 with storage_lock():
                     if local.exists():
+                        old_stat = local.stat()
+                        old_content = local.read_bytes()
+                        if old_content == xml:
+                            continue
                         try:
-                            ET.fromstring(local.read_bytes())
+                            ET.fromstring(old_content)
                         except (ET.ParseError, LookupError, ValueError):
                             pass
                         else:
-                            continue
+                            digest = hashlib.sha256(old_content).hexdigest()
+                            previous = INBOX / "歷史版本" / digest / name
+                            if not previous.exists():
+                                previous.parent.mkdir(parents=True, exist_ok=True)
+                                write_atomically(previous, old_content, mtime_ns=old_stat.st_mtime_ns)
                     write_atomically(local, xml)
             except (ET.ParseError, LookupError, ValueError, OSError) as exc:
-                self.log(f"無法儲存結果 {name}：{exc}；下一輪重試。")
+                self.log(f"無法儲存結果 {name}：{exc}；後續輪詢再試。")
         self.recover_result_index()
 
     def recover_result_index(self) -> None:
@@ -357,10 +380,14 @@ class Receiver:
     def index_local_results(self) -> None:
         added = []
         with storage_lock():
-            raw_files = tuple(
+            result_paths = [*INBOX.iterdir(), *(INBOX / "歷史版本").glob("*/*")]
+            signatures = [
                 (path, file_signature(path))
-                for path in sorted(INBOX.iterdir()) if path.suffix.lower() == ".xml"
-            )
+                for path in result_paths if path.suffix.lower() == ".xml"
+            ]
+            raw_files = tuple(sorted(signatures, key=lambda item: (
+                item[1][2] if item[1] is not None else 0, item[0].parent == INBOX, item[0],
+            )))
             index_file = file_signature(JSONL_PATH)
             # An unchanged poll only stats files. A failed commit keeps the old signature.
             if self.index_signature == (index_file, raw_files):
