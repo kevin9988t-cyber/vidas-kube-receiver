@@ -8,9 +8,9 @@
 
 程式是 FTP 用戶端，預設使用埠 21、被動模式與 30 秒輪詢。連線設定在儲存時驗證，包含密碼在內的設定只在本次執行期間有效。操作步驟與人工核對方式見[使用說明](../02_使用說明/README.md)。
 
-**收件與索引。** 每輪先從伺服器 `/upload` 下載結果 XML，再處理送單。可解析的原始 XML 以原子替換方式存入 `資料/結果`。單一格式錯誤會記錄並在下一輪重試，同輪仍可處理後續結果與待送要求。
+**收件與索引。** 每輪先從伺服器 `/upload` 下載結果 XML，再處理送單。可解析的原始 XML 以原子替換方式存入 `資料/結果`。單一格式錯誤會記錄並在後續輪詢重試，同輪仍可處理後續結果與待送要求。
 
-報告頁讀取 `資料/結果資料.jsonl`。開始連線時會先以本機原始 XML 補建索引，連線後每輪亦可恢復索引寫入失敗。程式按檔名與 XML 內容去重，保留可解析的舊列，略過損壞列，從現存原始 XML 補回缺列。檔案狀態相同時略過重讀內容，需補登或修復時以原子替換更新索引。若本機仍有有效的同名原始 XML，程式會略過該遠端檔案。
+報告頁讀取 `資料/結果資料.jsonl`。開始連線時會先以本機原始 XML 補建索引，連線後每輪亦可恢復索引寫入失敗。程式按檔名與 XML 內容去重，保留可解析的舊列，略過損壞列，從現存原始 XML 補回缺列。檔案狀態相同時略過重讀內容，需補登或修復時以原子替換更新索引。每輪先下載尚未取得的結果，再輪流複查最多五個已下載的同名檔案。內容有變更時先在 `資料/結果/歷史版本` 保留舊 XML，再更新本機的同名檔案。補建索引時會讀取兩處的原始 XML。
 
 **送單與封存。** `待送檢驗要求` 中的 XML 驗證失敗時留在原處。驗證成功後，程式先將檔案移入 `待確認`，比對內容仍與驗證時相同，才以 FTP `STOR` 傳至伺服器 `/download`。
 
@@ -31,6 +31,7 @@
 | 壞 XML 之後，正常結果可入索引，同輪可送單 | `test_invalid_xml_does_not_block_later_result_or_outbound_poll` |
 | 原始 XML 在索引寫入失敗、FTP 離線、舊索引損壞或索引剛寫入即被移除時仍可補回 | `test_recovers_original_file_after_index_write_failure_and_restart`<br>`test_local_index_recovers_on_start_even_if_ftp_is_unavailable`<br>`test_torn_legacy_index_rebuild_keeps_good_rows_and_drops_replays`<br>`test_next_poll_recovers_index_removed_immediately_after_commit` |
 | 本機原始 XML 移除後，可下載同名新內容並保留新舊索引列。輪詢略過未變檔案，有變更或寫入失敗時重新處理 | `test_reused_result_filename_keeps_old_and_new_content`<br>`test_idle_poll_skips_raw_reads_but_changed_files_and_failed_writes_retry` |
+| 本機原始 XML 仍在時，遠端同名新內容會保留兩份原始 XML。新檔優先下載，既有檔按輪次複查 | `test_remote_replacement_preserves_original_xml_and_recovers_both_versions`<br>`test_rechecks_old_names_within_budget_without_delaying_new_results` |
 | FTP 回覆中斷或無法落本機紀錄時保留待確認。已確認的上傳遇到封存失敗時只重試封存 | `test_lost_stor_reply_retains_original_and_blocks_same_name`<br>`test_acknowledged_stor_without_local_receipt_stays_pending_confirmation`<br>`test_successful_stor_is_not_repeated_after_archive_failure` |
 | 驗證後變動的檔案不會上傳。同一行程的兩個接收執行緒同時讀到同一份待送檔時，只上傳一次 | `test_request_changed_after_validation_is_not_sent`<br>`test_competing_workers_only_transfer_the_same_queued_file_once` |
 

@@ -156,6 +156,60 @@ class ReceiverTests(unittest.TestCase):
         self.assertEqual([record["filename"] for record in self.records()], ["local.xml"])
         self.assertEqual(self.records()[0]["specimens"][0]["tests"][0]["value"], "4567 | example")
 
+    def test_remote_replacement_preserves_original_xml_and_recovers_both_versions(self):
+        receiver = self.receiver()
+        original_name = "reused.xml"
+        ftp = FakeFTP({original_name: RESULT})
+        receiver.retrieve_results(ftp)
+        local = app.INBOX / original_name
+        original_mtime = local.stat().st_mtime_ns
+
+        updated = RESULT.replace(b"123", b"456")
+        self.assertEqual(len(updated), len(RESULT))
+        ftp.results[original_name] = updated
+        receiver.retrieve_results(ftp)
+        receiver.retrieve_results(ftp)
+
+        archived, = (app.INBOX / "歷史版本").glob(f"*/{original_name}")
+        self.assertEqual(archived.read_bytes(), RESULT)
+        self.assertEqual(archived.stat().st_mtime_ns, original_mtime)
+        self.assertEqual(local.read_bytes(), updated)
+        expected = [(original_name, "123 | example"), (original_name, "456 | example")]
+
+        def indexed():
+            return [
+                (message["filename"], message["specimens"][0]["tests"][0]["value"])
+                for message in self.records()
+            ]
+
+        self.assertEqual(indexed(), expected)
+        app.JSONL_PATH.unlink()
+        self.receiver().recover_result_index()
+        self.assertEqual(indexed(), expected)
+
+    def test_rechecks_old_names_within_budget_without_delaying_new_results(self):
+        receiver = self.receiver()
+        old_names = [f"old-{index:02}.xml" for index in range(app.RESULT_RECHECKS_PER_POLL + 2)]
+        ftp = FakeFTP({name: RESULT for name in old_names})
+        receiver.retrieve_results(ftp)
+        self.assertEqual(ftp.downloads, old_names)
+
+        updated_name = old_names[-1]
+        ftp.results[updated_name] = RESULT.replace(b"123", b"456")
+        ftp.results["new.xml"] = RESULT.replace(b"123", b"789")
+        ftp.downloads.clear()
+        receiver.retrieve_results(ftp)
+        self.assertEqual(ftp.downloads, ["new.xml", *old_names[:app.RESULT_RECHECKS_PER_POLL]])
+        ftp.downloads.clear()
+        receiver.retrieve_results(ftp)
+        self.assertEqual(len(ftp.downloads), app.RESULT_RECHECKS_PER_POLL)
+        self.assertIn(updated_name, ftp.downloads)
+        self.assertEqual(
+            [record["specimens"][0]["tests"][0]["value"] for record in self.records()
+             if record["filename"] == updated_name],
+            ["123 | example", "456 | example"],
+        )
+
     def test_next_poll_recovers_index_removed_immediately_after_commit(self):
         receiver = self.receiver()
         (app.INBOX / "local.xml").write_bytes(RESULT)
