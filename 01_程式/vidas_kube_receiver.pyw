@@ -13,6 +13,7 @@ import tkinter as tk
 import xml.etree.ElementTree as ET
 from datetime import datetime
 from pathlib import Path
+from report_view import ReportView
 from tkinter import messagebox, ttk
 
 
@@ -355,21 +356,8 @@ class App:
         report_bar = ttk.Frame(report_tab, style="Card.TFrame", padding=(4, 2, 4, 12)); report_bar.grid(row=0, column=0, sticky="ew")
         self.report_count = tk.StringVar(value="尚無報告資料")
         ttk.Label(report_bar, textvariable=self.report_count, style="Count.TLabel").pack(side="left")
-        table_frame = ttk.Frame(report_tab, style="Card.TFrame", padding=1); table_frame.grid(row=1, column=0, sticky="nsew")
-        table_frame.columnconfigure(0, weight=1); table_frame.rowconfigure(0, weight=1)
-        columns = ("specimen", "patient", "item", "value", "unit", "status", "received")
-        self.report_table = ttk.Treeview(table_frame, columns=columns, show="headings", selectmode="browse")
-        headings = {"specimen": "檢體條碼號", "patient": "病歷號", "item": "報告項目", "value": "數值", "unit": "單位", "status": "狀態／旗標", "received": "接收時間"}
-        widths = {"specimen": 170, "patient": 150, "item": 230, "value": 150, "unit": 90, "status": 140, "received": 160}
-        for column in columns:
-            self.report_table.heading(column, text=headings[column])
-            self.report_table.column(column, width=widths[column], minwidth=90, anchor="w")
-        self.report_table.grid(row=0, column=0, sticky="nsew")
-        self.report_table.tag_configure("alternate", background="#f7f9fc")
-        yscroll = ttk.Scrollbar(table_frame, orient="vertical", command=self.report_table.yview)
-        yscroll.grid(row=0, column=1, sticky="ns"); self.report_table.configure(yscrollcommand=yscroll.set)
-        xscroll = ttk.Scrollbar(report_tab, orient="horizontal", command=self.report_table.xview)
-        xscroll.grid(row=2, column=0, sticky="ew"); self.report_table.configure(xscrollcommand=xscroll.set)
+        self.browser = ReportView(report_tab, "kube", self.report_count)
+        self.browser.grid(row=1, column=0, sticky="nsew")
         log_tab.columnconfigure(0, weight=1); log_tab.rowconfigure(0, weight=1)
         self.log = tk.Text(log_tab, height=10, wrap="word", bg="white", fg="#35445b", relief="flat", padx=14, pady=12, font=("Microsoft JhengHei UI", 10), state="disabled")
         self.log.grid(row=0, column=0, sticky="nsew")
@@ -472,33 +460,7 @@ class App:
         if signature == self.report_signature:
             return
         self.report_signature = signature
-        self.report_table.delete(*self.report_table.get_children())
-        count = 0
-        if signature is not None:
-            try:
-                messages = [json.loads(line) for line in JSONL_PATH.read_text(encoding="utf-8").splitlines() if line.strip()]
-                rows = []
-                for message in messages:
-                    received = str(message.get("received_at", "")).replace("T", " ")[:19]
-                    for specimen in message.get("specimens", []):
-                        specimen_id = specimen.get("specimen_id") or "（未提供）"
-                        patient_id = specimen.get("patient_id") or "（未提供）"
-                        for test in specimen.get("tests", []):
-                            item = test.get("test_name") or test.get("test_identifier") or "（未提供）"
-                            code = test.get("test_identifier", "")
-                            if code and code not in item:
-                                item = f"{item} ({code})"
-                            result = test.get("value") or "（無數值）"
-                            unit = test.get("unit") or "-"
-                            status = " / ".join(x for x in (test.get("result_status", ""), test.get("abnormal_flags", "")) if x) or "-"
-                            rows.append((specimen_id, patient_id, item, result, unit, status, received or "-"))
-                for row_index, row in enumerate(reversed(rows[-5000:])):
-                    self.report_table.insert("", "end", values=row, tags=("alternate",) if row_index % 2 else ())
-                count = len(rows)
-            except (OSError, ValueError, TypeError) as exc:
-                self.report_count.set(f"讀取結果失敗：{exc}")
-                return
-        self.report_count.set(f"共 {count} 筆報告" if count else "尚無報告資料")
+        self.browser.load(JSONL_PATH)
 
     def close(self):
         self.stop.set(); self.root.destroy()
