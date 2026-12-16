@@ -13,7 +13,7 @@ import tkinter as tk
 import xml.etree.ElementTree as ET
 from datetime import datetime
 from pathlib import Path
-from report_view import ReportView
+from report_view import header, ReportView
 from tkinter import messagebox, ttk
 
 
@@ -339,24 +339,21 @@ class App:
         style.configure("TNotebook.Tab", background="#e9eef4", foreground="#53647a", font=("Microsoft JhengHei UI", 10, "bold"), padding=(16, 10))
         style.map("TNotebook.Tab", background=[("selected", "white")], foreground=[("selected", "#176b54")])
         outer = ttk.Frame(root, padding=(22, 18)); outer.pack(fill="both", expand=True)
-        toolbar = ttk.Frame(outer); toolbar.pack(fill="x", pady=(0, 14))
+        toolbar = header(outer, "VIDAS KUBE")
         self.settings_button = ttk.Button(toolbar, text="連線設定", command=self.open_settings)
         self.settings_button.pack(side="right", padx=(8, 0))
         self.start = ttk.Button(toolbar, text="開始連線", style="Accent.TButton", command=self.begin)
         self.start.pack(side="right", padx=(8, 0))
         self.stop_button = ttk.Button(toolbar, text="停止", command=self.end, state="disabled")
         self.stop_button.pack(side="right")
-        status = ttk.Frame(outer, style="Card.TFrame", padding=(16, 13)); status.pack(fill="x", pady=(0, 14))
+        status = ttk.Frame(outer, style="Card.TFrame", padding=(18, 8)); status.pack(fill="x")
         ttk.Label(status, text="連線狀態", style="Status.TLabel").pack(side="left")
         ttk.Label(status, textvariable=self.status, style="Status.TLabel").pack(side="left", padx=(12, 0))
         tabs = ttk.Notebook(outer); tabs.pack(fill="both", expand=True)
-        report_tab = ttk.Frame(tabs, padding=14); log_tab = ttk.Frame(tabs, padding=14)
+        report_tab = ttk.Frame(tabs, padding=0); log_tab = ttk.Frame(tabs, padding=14)
         tabs.add(report_tab, text="檢體報告"); tabs.add(log_tab, text="連線紀錄")
         report_tab.columnconfigure(0, weight=1); report_tab.rowconfigure(1, weight=1)
-        report_bar = ttk.Frame(report_tab, style="Card.TFrame", padding=(4, 2, 4, 12)); report_bar.grid(row=0, column=0, sticky="ew")
-        self.report_count = tk.StringVar(value="尚無報告資料")
-        ttk.Label(report_bar, textvariable=self.report_count, style="Count.TLabel").pack(side="left")
-        self.browser = ReportView(report_tab, "kube", self.report_count)
+        self.browser = ReportView(report_tab, "kube")
         self.browser.grid(row=1, column=0, sticky="nsew")
         log_tab.columnconfigure(0, weight=1); log_tab.rowconfigure(0, weight=1)
         self.log = tk.Text(log_tab, height=10, wrap="word", bg="white", fg="#35445b", relief="flat", padx=14, pady=12, font=("Microsoft JhengHei UI", 10), state="disabled")
